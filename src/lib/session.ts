@@ -14,8 +14,10 @@ function key() {
   return new TextEncoder().encode(secret);
 }
 
-export async function createSession(userId: string) {
-  const token = await new SignJWT({ sub: userId })
+// v = User.sessionVersion w chwili logowania. Gdy wersja w bazie wzrośnie (zmiana hasła,
+// „wyloguj ze wszystkich urządzeń”), stare ciasteczka przestają działać.
+export async function createSession(userId: string, sessionVersion: number) {
+  const token = await new SignJWT({ sub: userId, v: sessionVersion })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime(`${MAX_AGE}s`)
@@ -39,10 +41,14 @@ export const currentUser = cache(async () => {
   try {
     const { payload } = await jwtVerify(token, key());
     if (!payload.sub) return null;
-    return await db.user.findUnique({
+    const user = await db.user.findUnique({
       where: { id: payload.sub },
-      select: { id: true, name: true, email: true, accountType: true, verified: true, companyName: true, phone: true, role: true },
+      select: { id: true, name: true, email: true, accountType: true, verified: true, companyName: true, phone: true, role: true, sessionVersion: true },
     });
+    // tokeny sprzed wprowadzenia wersji nie mają pola v: traktujemy je jak wersję 0
+    const v = typeof payload.v === "number" ? payload.v : 0;
+    if (!user || user.sessionVersion !== v) return null;
+    return user;
   } catch {
     return null;
   }

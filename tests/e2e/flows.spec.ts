@@ -191,3 +191,129 @@ test("telefon: brak poziomego przewijania na kluczowych stronach", async ({ page
     expect(overflow, p).toBeLessThanOrEqual(0);
   }
 });
+
+// ---------- logowanie: reset i zmiana hasła ----------
+
+const OUTBOX = path.join(__dirname, "..", "..", "test-results", "outbox");
+
+async function lastMailTo(email: string) {
+  const { readdir, readFile } = await import("node:fs/promises");
+  for (let i = 0; i < 20; i++) {
+    const files = (await readdir(OUTBOX).catch(() => [] as string[])).sort().reverse();
+    for (const f of files) {
+      const mail = JSON.parse(await readFile(path.join(OUTBOX, f), "utf8")) as { to: string; text: string };
+      if (mail.to === email) return mail;
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`Brak e-maila do ${email}`);
+}
+
+async function registerWith(page: Page, email: string, password: string) {
+  await page.goto("/rejestracja");
+  await page.fill("#name", "Reset Testowy");
+  await page.fill("#email", email);
+  await page.fill("#password", password);
+  await page.getByRole("button", { name: "Załóż konto" }).click();
+  await page.waitForURL((u) => u.pathname === "/");
+}
+
+test("reset hasła linkiem z e-maila wylogowuje stare sesje", async ({ page, browser }) => {
+  const errors = trackErrors(page);
+  const email = `reset${uniq()}@test.maszinero`;
+  await registerWith(page, email, "stare-haslo-1");
+
+  // druga przeglądarka zalogowana starym hasłem
+  const other = await browser.newContext();
+  const otherPage = await other.newPage();
+  await otherPage.goto("/logowanie?next=/konto");
+  await otherPage.fill("#email", email);
+  await otherPage.fill("#password", "stare-haslo-1");
+  await otherPage.getByRole("button", { name: "Zaloguj się" }).click();
+  await otherPage.waitForURL("**/konto");
+
+  await page.context().clearCookies();
+  await page.goto("/logowanie");
+  await page.getByRole("link", { name: "Nie pamiętasz hasła?" }).click();
+  await page.fill("#email", email);
+  await page.getByRole("button", { name: "Wyślij link" }).click();
+  await expect(page.locator(".alert.ok")).toContainText("Jeśli konto z tym adresem istnieje");
+
+  // nieistniejący adres dostaje dokładnie ten sam komunikat
+  await page.goto("/logowanie/reset");
+  await page.fill("#email", `nie-ma${uniq()}@test.maszinero`);
+  await page.getByRole("button", { name: "Wyślij link" }).click();
+  await expect(page.locator(".alert.ok")).toContainText("Jeśli konto z tym adresem istnieje");
+
+  const mail = await lastMailTo(email);
+  const link = new URL(mail.text.match(/https?:\/\/\S+nowe-haslo\?token=\S+/)![0]);
+  await page.goto(link.pathname + link.search);
+  await page.fill("#password", "nowe-haslo-2");
+  await page.fill("#password2", "inne-haslo");
+  await page.getByRole("button", { name: "Ustaw hasło i zaloguj" }).click();
+  await expect(page.locator(".alert.err")).toHaveText("Hasła nie są takie same");
+  await page.fill("#password", "nowe-haslo-2");
+  await page.fill("#password2", "nowe-haslo-2");
+  await page.getByRole("button", { name: "Ustaw hasło i zaloguj" }).click();
+  await page.waitForURL("**/konto?haslo=zmienione");
+  await expect(page.locator(".alert.ok")).toContainText("Nowe hasło ustawione");
+
+  // link działa tylko raz
+  await page.goto(link.pathname + link.search);
+  await expect(page.locator(".alert.err")).toContainText("wygasł albo został już użyty");
+
+  // stara sesja w drugiej przeglądarce wygasła
+  await otherPage.goto("/konto");
+  await otherPage.waitForURL(/\/logowanie/);
+  await other.close();
+
+  // stare hasło już nie działa, nowe tak
+  await page.context().clearCookies();
+  await page.goto("/logowanie");
+  await page.fill("#email", email);
+  await page.fill("#password", "stare-haslo-1");
+  await page.getByRole("button", { name: "Zaloguj się" }).click();
+  await expect(page.locator(".alert.err")).toHaveText("Nieprawidłowy e-mail lub hasło");
+  await page.fill("#password", "nowe-haslo-2");
+  await page.getByRole("button", { name: "Zaloguj się" }).click();
+  await page.waitForURL((u) => !u.pathname.startsWith("/logowanie"));
+  expect(errors).toEqual([]);
+});
+
+test("zmiana hasła w koncie i wylogowanie ze wszystkich urządzeń", async ({ page }) => {
+  const errors = trackErrors(page);
+  const email = `zmiana${uniq()}@test.maszinero`;
+  await registerWith(page, email, "pierwsze-haslo");
+  await page.goto("/konto");
+
+  await page.fill("#currentPassword", "zle-haslo-xx");
+  await page.fill("#newPassword", "drugie-haslo");
+  await page.fill("#newPassword2", "drugie-haslo");
+  await page.getByRole("button", { name: "Zmień hasło" }).click();
+  await expect(page.locator(".alert.err")).toHaveText("Obecne hasło jest nieprawidłowe");
+
+  await page.fill("#currentPassword", "pierwsze-haslo");
+  await page.fill("#newPassword", "drugie-haslo");
+  await page.fill("#newPassword2", "drugie-haslo");
+  // przycisk „Pokaż” odsłania wpisane hasło
+  await page.locator(".pw", { has: page.locator("#newPassword") }).getByRole("button", { name: "Pokaż" }).click();
+  await expect(page.locator("#newPassword")).toHaveAttribute("type", "text");
+  await page.getByRole("button", { name: "Zmień hasło" }).click();
+  await expect(page.locator(".alert.ok")).toContainText("Hasło zmienione");
+
+  // to urządzenie zostaje zalogowane
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Moje konto" })).toBeVisible();
+
+  await page.getByRole("button", { name: "Wyloguj ze wszystkich urządzeń" }).click();
+  await page.waitForURL("**/logowanie?wylogowano=wszedzie");
+  await expect(page.locator(".alert.ok")).toContainText("ze wszystkich urządzeń");
+  await page.goto("/konto");
+  await page.waitForURL(/\/logowanie/);
+
+  await page.fill("#email", email);
+  await page.fill("#password", "drugie-haslo");
+  await page.getByRole("button", { name: "Zaloguj się" }).click();
+  await page.waitForURL("**/konto");
+  expect(errors).toEqual([]);
+});

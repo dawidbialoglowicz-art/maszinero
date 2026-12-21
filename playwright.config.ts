@@ -1,6 +1,9 @@
 import { defineConfig, devices } from "@playwright/test";
+import path from "node:path";
 
 const PORT = Number(process.env.E2E_PORT ?? 3100);
+// e-maile (np. link do resetu hasła) zapisują się tu jako pliki JSON, żeby test mógł je odczytać
+const MAIL_OUTBOX_DIR = path.join(__dirname, "test-results", "outbox");
 
 export default defineConfig({
   testDir: "tests/e2e",
@@ -15,5 +18,6 @@ export default defineConfig({
     url: `http://localhost:${PORT}`,
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
+    env: { MAIL_OUTBOX_DIR },
   },
 });
