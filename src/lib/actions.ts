@@ -13,13 +13,15 @@ import { isListingBlobUrl, normalizeNip, normalizePhone, parseAmount, parseIntPa
 import { qualifiesForScrap, SCRAP_MAX_PLN_PER_KG } from "./scrap";
 import { AUCTION_DURATIONS_DAYS } from "./auction-rules";
 import { placeBid } from "./auctions";
+import { consumeResetToken, issueResetToken } from "./password-reset";
+import { escapeHtml, mailConfigured, sendMail, siteUrl } from "./mail";
 
 export type FormState = { error?: string; fields?: Record<string, string> } | undefined;
 
 function echo(fd: FormData) {
   const out: Record<string, string> = {};
   fd.forEach((v, k) => {
-    if (typeof v === "string" && !k.startsWith("$") && k !== "password") out[k] = v;
+    if (typeof v === "string" && !k.startsWith("$") && !/password|token/i.test(k)) out[k] = v;
   });
   return out;
 }
@@ -37,10 +39,12 @@ const LOGIN_MAX_FAILS = 8;
 let dummyHash: Promise<string> | undefined;
 const getDummyHash = () => (dummyHash ??= bcrypt.hash("konto-nie-istnieje", 12));
 
+const passwordSchema = z.string().min(8, "Hasło musi mieć co najmniej 8 znaków").max(200, "Hasło jest za długie");
+
 const registerSchema = z.object({
   name: z.string().trim().min(2, "Podaj imię i nazwisko").max(80),
   email: z.email("Nieprawidłowy adres e-mail").max(254).transform((s) => s.toLowerCase()),
-  password: z.string().min(8, "Hasło musi mieć co najmniej 8 znaków").max(200, "Hasło jest za długie"),
+  password: passwordSchema,
   accountType: z.enum(["PRIVATE", "COMPANY"], "Wybierz rodzaj konta"),
 });
 
@@ -68,7 +72,7 @@ export async function register(_: FormState, fd: FormData): Promise<FormState> {
     const user = await db.user.create({
       data: { name: d.name, email: d.email, passwordHash: await bcrypt.hash(d.password, 12), phone, accountType: d.accountType, companyName, nip },
     });
-    await createSession(user.id);
+    await createSession(user.id, user.sessionVersion);
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
       return { error: "Konto z tym adresem e-mail już istnieje", fields: echo(fd) };
@@ -84,19 +88,91 @@ export async function login(_: FormState, fd: FormData): Promise<FormState> {
   const since = new Date(Date.now() - LOGIN_WINDOW_MS);
   const fails = await db.loginAttempt.count({ where: { email, success: false, createdAt: { gte: since } } });
   if (fails >= LOGIN_MAX_FAILS) {
-    return { error: "Zbyt wiele nieudanych prób. Spróbuj ponownie za 15 minut.", fields: { email } };
+    return { error: "Zbyt wiele nieudanych prób. Spróbuj ponownie za 15 minut albo ustaw nowe hasło (link „Nie pamiętasz hasła?”).", fields: { email } };
   }
   const user = email ? await db.user.findUnique({ where: { email } }) : null;
   const ok = await bcrypt.compare(password, user?.passwordHash ?? (await getDummyHash()));
   await db.loginAttempt.create({ data: { email, success: Boolean(user && ok) } });
   if (!user || !ok) return { error: "Nieprawidłowy e-mail lub hasło", fields: { email } };
-  await createSession(user.id);
+  await createSession(user.id, user.sessionVersion);
   redirect(safeNext(fd.get("next")));
 }
 
 export async function logout() {
   await destroySession();
   redirect("/");
+}
+
+const RESET_SENT = "Jeśli konto z tym adresem istnieje, wysłaliśmy na nie link do ustawienia nowego hasła. Link jest ważny przez godzinę.";
+
+export async function requestPasswordReset(_: FormState, fd: FormData): Promise<FormState> {
+  const email = str(fd, "email").toLowerCase().slice(0, 254);
+  if (!z.email().safeParse(email).success) return { error: "Nieprawidłowy adres e-mail", fields: { email } };
+  if (!mailConfigured()) return { error: "Reset hasła jest chwilowo niedostępny. Napisz do nas: kontakt@maszinero.pl", fields: { email } };
+
+  // ta sama odpowiedź, czy konto istnieje, czy nie, żeby formularz nie zdradzał adresów z bazy
+  const user = await db.user.findUnique({ where: { email }, select: { id: true, name: true, email: true } });
+  if (user) {
+    const token = await issueResetToken(user.id);
+    if (token) {
+      const link = `${siteUrl()}/logowanie/nowe-haslo?token=${token}`;
+      try {
+        await sendMail({
+          to: user.email,
+          subject: "Ustaw nowe hasło w Maszinero.pl",
+          text: `Dzień dobry ${user.name},\n\nktoś (prawdopodobnie Ty) poprosił o zmianę hasła do konta w Maszinero.pl.\nNowe hasło ustawisz tutaj (link działa przez godzinę i tylko raz):\n\n${link}\n\nJeśli to nie Ty, zignoruj tę wiadomość. Twoje hasło się nie zmieni.\n\nZespół Maszinero.pl`,
+          html: `<p>Dzień dobry ${escapeHtml(user.name)},</p><p>ktoś (prawdopodobnie Ty) poprosił o zmianę hasła do konta w Maszinero.pl.</p><p><a href="${link}">Ustaw nowe hasło</a></p><p>Link działa przez godzinę i tylko raz. Jeśli to nie Ty, zignoruj tę wiadomość. Twoje hasło się nie zmieni.</p><p>Zespół Maszinero.pl</p>`,
+        });
+      } catch (e) {
+        console.error("Nie udało się wysłać e-maila z resetem hasła", e);
+        return { error: "Nie udało się wysłać e-maila. Spróbuj ponownie za kilka minut.", fields: { email } };
+      }
+    }
+  }
+  return { fields: { email, sent: RESET_SENT } };
+}
+
+export async function resetPassword(_: FormState, fd: FormData): Promise<FormState> {
+  const token = str(fd, "token");
+  const password = String(fd.get("password") ?? "");
+  const parsed = passwordSchema.safeParse(password);
+  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  if (password !== String(fd.get("password2") ?? "")) return { error: "Hasła nie są takie same" };
+
+  const user = await consumeResetToken(token, await bcrypt.hash(password, 12));
+  if (!user) return { error: "Link wygasł albo został już użyty. Poproś o nowy." };
+  // po udanym resecie zdejmujemy blokadę po nieudanych logowaniach
+  await db.loginAttempt.deleteMany({ where: { email: user.email, success: false } });
+  await createSession(user.id, user.sessionVersion);
+  redirect("/konto?haslo=zmienione");
+}
+
+export async function changePassword(_: FormState, fd: FormData): Promise<FormState> {
+  const me = await currentUser();
+  if (!me) redirect("/logowanie?next=/konto");
+  const current = String(fd.get("currentPassword") ?? "").slice(0, 200);
+  const password = String(fd.get("password") ?? "");
+  const parsed = passwordSchema.safeParse(password);
+  if (!parsed.success) return { error: parsed.error.issues[0].message };
+  if (password !== String(fd.get("password2") ?? "")) return { error: "Nowe hasła nie są takie same" };
+
+  const user = await db.user.findUniqueOrThrow({ where: { id: me.id }, select: { passwordHash: true } });
+  if (!(await bcrypt.compare(current, user.passwordHash))) return { error: "Obecne hasło jest nieprawidłowe" };
+  const updated = await db.user.update({
+    where: { id: me.id },
+    data: { passwordHash: await bcrypt.hash(password, 12), sessionVersion: { increment: 1 } },
+    select: { sessionVersion: true },
+  });
+  // inne urządzenia zostają wylogowane, to zostaje zalogowane
+  await createSession(me.id, updated.sessionVersion);
+  return { fields: { saved: "1" } };
+}
+
+export async function logoutEverywhere() {
+  const me = await currentUser();
+  if (me) await db.user.update({ where: { id: me.id }, data: { sessionVersion: { increment: 1 } } });
+  await destroySession();
+  redirect("/logowanie?wylogowano=wszedzie");
 }
 
 // ---------- ogłoszenia ----------
